@@ -1,13 +1,18 @@
-"""Локальный синтез русской речи с помощью eSpeak NG."""
+"""Локальный синтез русской речи с помощью Piper или eSpeak NG."""
 import argparse
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unicodedata
 import wave
 from pathlib import Path
 
+from voices import synthesize_voice
+
+VOICES = {"female": "Женский (Ирина)", "child": "Детский (стилизация)",
+          "classic": "Классический (eSpeak NG)"}
 ABBREVIATIONS = {"ЛГТУ": "эл гэ тэ у", "ИДЗ": "и дэ зэ", "ИИ": "и и", "ПК": "пэ ка"}
 SHORT_FORMS = {
     r"(?<!\w)т\.[ \t]*д\.(?!\w)": "и так далее",
@@ -53,9 +58,13 @@ def wav_info(path):
                 "channels": wav.getnchannels(), "seconds": frames / rate}
 
 
-def synthesize(text, output, speed=160, pitch=50):
+def synthesize(text, output, speed=160, pitch=50, *, voice="classic"):
     if not 80 <= speed <= 300 or not 0 <= pitch <= 99:
         raise ValueError("Темп должен быть 80–300, высота — 0–99.")
+    if voice not in VOICES:
+        raise ValueError("Неизвестный голос.")
+    if voice != "classic" and pitch != 50:
+        raise ValueError("Параметр --pitch доступен для голоса classic.")
     prepared = prepare(text)
     output = Path(output)
     if output.suffix.lower() != ".wav":
@@ -63,11 +72,24 @@ def synthesize(text, output, speed=160, pitch=50):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         draft = Path(temp) / "speech.wav"
-        run_engine(["-s", str(speed), "-p", str(pitch), "-w", str(draft)],
-                   prepared)
+        if voice == "classic":
+            run_engine(["-s", str(speed), "-p", str(pitch), "-w", str(draft)],
+                       prepared)
+        else:
+            synthesize_voice(prepared, draft, speed, child=voice == "child")
         info = wav_info(draft)
         draft.replace(output)
     return prepared, info
+
+
+def select_voice():
+    choices = dict(zip(("1", "2", "3"), VOICES))
+    for key, voice in choices.items():
+        print(f"{key} — {VOICES[voice]}")
+    choice = input("Голос [1]: ").strip() or "1"
+    if choice not in choices:
+        raise ValueError("Выберите голос 1, 2 или 3.")
+    return choices[choice]
 
 
 def main():
@@ -78,9 +100,16 @@ def main():
     parser.add_argument("-o", "--output", type=Path, default=Path("speech.wav"))
     parser.add_argument("--speed", type=int, default=160)
     parser.add_argument("--pitch", type=int, default=50)
+    parser.add_argument("--voice", choices=VOICES, help="режим озвучивания")
     parser.add_argument("--ipa", action="store_true", help="показать фонемы")
     args = parser.parse_args()
     try:
+        voice = args.voice
+        if voice is None and len(sys.argv) == 1 and sys.stdin.isatty():
+            voice = select_voice()
+        voice = voice or "classic"
+        if args.ipa and voice != "classic":
+            raise ValueError("Параметр --ipa доступен для голоса classic.")
         if args.file is not None:
             text = args.file.read_text(encoding="utf-8-sig")
         elif args.text is not None:
@@ -89,7 +118,8 @@ def main():
             text = input("Введите текст для озвучивания: ")
         if args.file and args.output.resolve() == args.file.resolve():
             raise ValueError("Для WAV укажите другой путь.")
-        prepared, info = synthesize(text, args.output, args.speed, args.pitch)
+        prepared, info = synthesize(text, args.output, args.speed, args.pitch, voice=voice)
+        print("Голос:", VOICES[voice])
         print("Подготовленный текст:", prepared)
         if args.ipa:
             print("Фонемы:", run_engine(["-q", "--ipa"], prepared))
