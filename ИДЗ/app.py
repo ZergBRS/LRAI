@@ -10,18 +10,20 @@ from PySide6.QtCore import QBuffer, QIODevice, QSaveFile, QStandardPaths, QThrea
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
     QPlainTextEdit, QPushButton, QSlider, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from library import Library
-from synth import VOICES, synthesize
+from synth import PAUSE_SCALES, VOICES, synthesize
 
 HERE = Path(__file__).resolve().parent
 MAX_TEXT = 6000
 HORIZONTAL = Qt.Orientation.Horizontal
 USER_ROLE = Qt.ItemDataRole.UserRole
+PAUSE_LABELS = {0: "Обычное озвучивание", 1: "Паузы сети", 3: "Длинные паузы ×3"}
+WAV_NAMES = {0: "речь_обычная.wav", 1: "речь_с_паузами.wav", 3: "речь_с_длинными_паузами.wav"}
 
 
 def label(text, role=""):
@@ -137,19 +139,24 @@ class LoginPage(QWidget):
 
 
 class SynthesisJob(QThread):
-    succeeded = Signal(bytes, float)
+    succeeded = Signal(bytes, float, list)
     failed = Signal(str)
 
-    def __init__(self, text, voice, speed, parent):
+    def __init__(self, text, voice, speed, neural_pauses, pause_scale, parent):
         super().__init__(parent)
         self.text, self.voice, self.speed = text, voice, speed
+        self.neural_pauses = neural_pauses
+        self.pause_scale = pause_scale
 
     def run(self):
         try:
             with tempfile.TemporaryDirectory() as folder:
                 path = Path(folder) / "speech.wav"
-                _, info = synthesize(self.text, path, self.speed, voice=self.voice)
-                self.succeeded.emit(path.read_bytes(), info["seconds"])
+                _, info = synthesize(
+                    self.text, path, self.speed, voice=self.voice,
+                    neural_pauses=self.neural_pauses, pause_scale=self.pause_scale,
+                )
+                self.succeeded.emit(path.read_bytes(), info["seconds"], info.get("pauses_ms", []))
         except Exception as error:
             self.failed.emit(f"Синтез не удался. {error}")
 
@@ -162,6 +169,7 @@ class Studio(QWidget):
         self.library, self.profile = library, profile
         self.job = None
         self.current_wav = b""
+        self.current_pause_scale = 0
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
         self.audio.setVolume(0.75)
@@ -184,10 +192,19 @@ class Studio(QWidget):
         self.speed.valueChanged.connect(
             lambda value: self.speed_label.setText(f"{value / 160:.2f}×".replace(".", ","))
         )
+        self.neural_pauses = QCheckBox("Нейросетевые паузы между предложениями")
+        self.neural_pauses.setChecked(True)
+        self.neural_pauses.setToolTip("Этот режим применяется при следующем нажатии «Озвучить».")
+        self.pause_scale = QComboBox()
+        for name, scale in zip(("Обычные ×1", "Длинные ×3"), PAUSE_SCALES):
+            self.pause_scale.addItem(name, scale)
+        self.pause_scale.setAccessibleName("Длина нейросетевых пауз")
+        self.neural_pauses.toggled.connect(self.pause_scale.setEnabled)
         self.generate = button("Озвучить", "primary")
         self.generate.clicked.connect(self.start_synthesis)
         self.status = label("", "muted")
         self.status.setWordWrap(True)
+        self.recording_label = label("", "field")
 
         self.play = button("Воспроизвести")
         self.play.clicked.connect(self.toggle_playback)
@@ -255,8 +272,13 @@ class Studio(QWidget):
         options.addLayout(voice_group, stretch=1)
         options.addLayout(speed_group, stretch=1)
         layout.addLayout(options)
+        pauses_row = QHBoxLayout()
+        pauses_row.addWidget(self.neural_pauses, stretch=1)
+        pauses_row.addWidget(self.pause_scale)
+        layout.addLayout(pauses_row)
         layout.addWidget(self.generate)
         layout.addWidget(self.status)
+        layout.addWidget(self.recording_label)
 
         playback = QHBoxLayout()
         playback.addWidget(self.play)
@@ -298,31 +320,48 @@ class Studio(QWidget):
         if len(text) > MAX_TEXT:
             self.status.setText(f"Сократите текст до {MAX_TEXT} символов.")
             return
-        self.job = SynthesisJob(text, self.voice.currentData(), self.speed.value(), self)
+        self.job = SynthesisJob(
+            text, self.voice.currentData(), self.speed.value(), self.neural_pauses.isChecked(),
+            self.pause_scale.currentData(), self,
+        )
         self.job.succeeded.connect(self.record_ready)
         self.job.failed.connect(self.status.setText)
         self.job.finished.connect(self.synthesis_finished)
         self.generate.setEnabled(False)
+        self.entries.setEnabled(False)
+        self.player.stop()
+        self.refresh_player()
         self.busy_changed.emit(True)
         self.status.setText("Синтез речи…")
         self.job.start()
 
-    def record_ready(self, wav, seconds):
+    def record_ready(self, wav, seconds, pauses_ms):
+        notice = f"Запись готова · {seconds:.2f} с".replace(".", ",")
+        if pauses_ms:
+            preview = ", ".join(map(str, pauses_ms[:5]))
+            more = "…" if len(pauses_ms) > 5 else ""
+            notice += f" · Добавленные паузы {preview}{more} мс"
+        elif self.job.neural_pauses:
+            notice += " · Нет границ, куда можно вставить паузу."
         try:
             record_id = self.library.add_recording(
                 self.profile.id, self.job.text, self.job.voice, seconds, wav,
+                neural_pauses=bool(pauses_ms), pause_scale=self.job.pause_scale,
             )
         except sqlite3.Error:
-            self.load_audio(wav)
-            self.status.setText("Запись готова. Сохраните WAV, история недоступна.")
+            self.entries.setCurrentRow(-1)
+            self.load_audio(wav, seconds, self.job.pause_scale if pauses_ms else 0)
+            self.status.setText(f"{notice}\nИстория недоступна. Запись можно сохранить в WAV.")
         else:
             self.refresh_history(record_id)
-            self.status.setText(f"Запись готова · {seconds:.2f} с".replace(".", ","))
+            self.status.setText(notice)
 
     def synthesis_finished(self):
         self.job.deleteLater()
         self.job = None
         self.generate.setEnabled(True)
+        self.entries.setEnabled(True)
+        self.refresh_player()
         self.busy_changed.emit(False)
 
     def refresh_history(self, selected_id=None):
@@ -336,6 +375,8 @@ class Studio(QWidget):
                     snippet = snippet[:45] + "…"
                 date = datetime.fromisoformat(entry["created_at"]).replace(tzinfo=timezone.utc)
                 tag = "Ирина" if entry["voice"] == "female" else "Детский"
+                if entry["neural_pauses"]:
+                    tag += f" · {PAUSE_LABELS[entry['pause_scale']]}"
                 item = QListWidgetItem(f"{snippet}\n{tag} · {date.astimezone():%d.%m %H:%M}")
                 item.setData(USER_ROLE, entry["id"])
                 self.entries.addItem(item)
@@ -349,19 +390,28 @@ class Studio(QWidget):
         self.select_recording(self.entries.currentItem())
 
     def select_recording(self, item, _previous=None):
+        self.status.clear()
         try:
             record = self.library.recording(self.profile.id, item.data(USER_ROLE)) if item else None
         except sqlite3.Error:
             self.status.setText("Не удалось загрузить запись.")
             record = None
-        self.delete.setEnabled(record is not None)
-        self.load_audio(record["wav"] if record else b"")
+        if record:
+            scale = record["pause_scale"] if record["neural_pauses"] else 0
+            self.load_audio(record["wav"], record["seconds"], scale)
+        else:
+            self.load_audio(b"")
 
-    def load_audio(self, wav):
+    def load_audio(self, wav, seconds=0.0, pause_scale=0):
         self.player.stop()
         self.player.setSource(QUrl())
         self.buffer.close()
         self.current_wav = wav
+        self.current_pause_scale = pause_scale
+        mode = PAUSE_LABELS[pause_scale]
+        duration = f"{seconds:.2f}".replace(".", ",")
+        self.recording_label.setText(f"Выбрана запись · {mode} · {duration} с" if wav else "")
+        self.recording_label.setVisible(bool(wav))
         self.buffer.setData(wav)
         if wav:
             self.buffer.open(QIODevice.OpenModeFlag.ReadOnly)
@@ -369,9 +419,10 @@ class Studio(QWidget):
         self.refresh_player()
 
     def refresh_player(self, *_):
-        available = bool(self.current_wav)
+        available = bool(self.current_wav) and self.job is None
         self.play.setEnabled(available)
         self.export.setEnabled(available)
+        self.delete.setEnabled(available and self.entries.currentItem() is not None)
         playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         self.play.setText("Пауза" if playing else "Воспроизвести")
         duration, position = self.player.duration(), self.player.position()
@@ -393,7 +444,11 @@ class Studio(QWidget):
             self.player.play()
 
     def export_wav(self):
-        dialog = QFileDialog(self, "Сохранить WAV", "речь.wav", "Аудиозапись (*.wav)")
+        wav = self.current_wav
+        if not wav or self.job is not None:
+            return
+        name = WAV_NAMES[self.current_pause_scale]
+        dialog = QFileDialog(self, "Сохранить WAV", name, "Аудиозапись (*.wav)")
         dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
         dialog.setDefaultSuffix("wav")
         if not dialog.exec():
@@ -404,7 +459,7 @@ class Studio(QWidget):
             return
         output = QSaveFile(path)
         if (output.open(QIODevice.OpenModeFlag.WriteOnly)
-                and output.write(self.current_wav) == len(self.current_wav)
+                and output.write(wav) == len(wav)
                 and output.commit()):
             self.status.setText(f"Сохранено в {Path(path).name}")
         else:

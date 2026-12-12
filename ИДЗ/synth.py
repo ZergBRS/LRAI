@@ -13,6 +13,7 @@ from voices import synthesize_voice
 
 VOICES = {"female": "Женский (Ирина)", "child": "Детский (стилизация)",
           "classic": "Классический (eSpeak NG)"}
+PAUSE_SCALES = (1, 3)
 ABBREVIATIONS = {"ЛГТУ": "эл гэ тэ у", "ИДЗ": "и дэ зэ", "ИИ": "и и", "ПК": "пэ ка"}
 SHORT_FORMS = {
     r"(?<!\w)т\.[ \t]*д\.(?!\w)": "и так далее",
@@ -58,11 +59,16 @@ def wav_info(path):
                 "channels": wav.getnchannels(), "seconds": frames / rate}
 
 
-def synthesize(text, output, speed=160, pitch=50, *, voice="classic"):
+def synthesize(text, output, speed=160, pitch=50, *,
+               voice="classic", neural_pauses=False, pause_scale=1):
     if not 80 <= speed <= 300 or not 0 <= pitch <= 99:
         raise ValueError("Темп должен быть 80–300, высота — 0–99.")
     if voice not in VOICES:
         raise ValueError("Неизвестный голос.")
+    if pause_scale not in PAUSE_SCALES:
+        raise ValueError("Длина пауз задаётся множителем 1 или 3.")
+    if voice == "classic" and neural_pauses:
+        raise ValueError("Нейросетевые паузы доступны для голосов female и child.")
     if voice != "classic" and pitch != 50:
         raise ValueError("Параметр --pitch доступен для голоса classic.")
     prepared = prepare(text)
@@ -70,15 +76,21 @@ def synthesize(text, output, speed=160, pitch=50, *, voice="classic"):
     if output.suffix.lower() != ".wav":
         raise ValueError("Выходной файл должен иметь расширение .wav.")
     output.parent.mkdir(parents=True, exist_ok=True)
+    pauses_ms = []
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         draft = Path(temp) / "speech.wav"
         if voice == "classic":
             run_engine(["-s", str(speed), "-p", str(pitch), "-w", str(draft)],
                        prepared)
         else:
-            synthesize_voice(prepared, draft, speed, child=voice == "child")
+            pauses_ms = synthesize_voice(
+                prepared, draft, speed, child=voice == "child",
+                neural_pauses=neural_pauses, pause_scale=pause_scale,
+            )
         info = wav_info(draft)
         draft.replace(output)
+    if neural_pauses:
+        info["pauses_ms"] = pauses_ms
     return prepared, info
 
 
@@ -101,6 +113,9 @@ def main():
     parser.add_argument("--speed", type=int, default=160)
     parser.add_argument("--pitch", type=int, default=50)
     parser.add_argument("--voice", choices=VOICES, help="режим озвучивания")
+    parser.add_argument("--neural-pauses", action="store_true", help="паузы обученной модели")
+    parser.add_argument("--pause-scale", type=int, choices=PAUSE_SCALES, default=1,
+                        help="множитель длительности нейросетевых пауз")
     parser.add_argument("--ipa", action="store_true", help="показать фонемы")
     args = parser.parse_args()
     try:
@@ -118,11 +133,16 @@ def main():
             text = input("Введите текст для озвучивания: ")
         if args.file and args.output.resolve() == args.file.resolve():
             raise ValueError("Для WAV укажите другой путь.")
-        prepared, info = synthesize(text, args.output, args.speed, args.pitch, voice=voice)
+        prepared, info = synthesize(
+            text, args.output, args.speed, args.pitch, voice=voice,
+            neural_pauses=args.neural_pauses, pause_scale=args.pause_scale,
+        )
         print("Голос:", VOICES[voice])
         print("Подготовленный текст:", prepared)
         if args.ipa:
             print("Фонемы:", run_engine(["-q", "--ipa"], prepared))
+        if info.get("pauses_ms"):
+            print("Добавленные паузы, мс:", ", ".join(map(str, info["pauses_ms"])))
         print(f"WAV: {info['hz']} Гц, {info['bits']} бит, "
               f"каналов: {info['channels']}, {info['seconds']:.3f} с")
         print(args.output.resolve())

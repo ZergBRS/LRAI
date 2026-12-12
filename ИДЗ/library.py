@@ -49,11 +49,19 @@ class Library:
                     voice TEXT NOT NULL,
                     seconds REAL NOT NULL,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    wav BLOB NOT NULL
+                    wav BLOB NOT NULL,
+                    neural_pauses INTEGER NOT NULL DEFAULT 0,
+                    pause_scale INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE INDEX IF NOT EXISTS recordings_by_profile
                     ON recordings(profile_id, id DESC);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            columns = {column["name"] for column in db.execute("PRAGMA table_info(recordings)")}
+            if "neural_pauses" not in columns:
+                db.execute("ALTER TABLE recordings ADD COLUMN neural_pauses INTEGER NOT NULL DEFAULT 0")
+            if "pause_scale" not in columns:
+                db.execute("ALTER TABLE recordings ADD COLUMN pause_scale INTEGER NOT NULL DEFAULT 1")
 
     @contextmanager
     def connect(self):
@@ -98,19 +106,20 @@ class Library:
             return Profile(row["id"], row["username"])
         return None
 
-    def add_recording(self, profile_id, text, voice, seconds, wav):
+    def add_recording(self, profile_id, text, voice, seconds, wav, *,
+                      neural_pauses=False, pause_scale=1):
         with self.connect() as db:
             cursor = db.execute(
-                """INSERT INTO recordings (profile_id, text, voice, seconds, wav)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (profile_id, text, voice, seconds, wav),
+                """INSERT INTO recordings (profile_id, text, voice, seconds, wav, neural_pauses, pause_scale)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (profile_id, text, voice, seconds, wav, int(neural_pauses), pause_scale),
             )
             return cursor.lastrowid
 
     def history(self, profile_id):
         with self.connect() as db:
             return db.execute(
-                """SELECT id, text, voice, seconds, created_at FROM recordings
+                """SELECT id, text, voice, seconds, created_at, neural_pauses, pause_scale FROM recordings
                    WHERE profile_id = ? ORDER BY id DESC""",
                 (profile_id,),
             ).fetchall()
@@ -118,7 +127,7 @@ class Library:
     def recording(self, profile_id, recording_id):
         with self.connect() as db:
             return db.execute(
-                "SELECT wav FROM recordings WHERE profile_id = ? AND id = ?",
+                "SELECT wav, seconds, neural_pauses, pause_scale FROM recordings WHERE profile_id = ? AND id = ?",
                 (profile_id, recording_id),
             ).fetchone()
 

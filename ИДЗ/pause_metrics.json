@@ -1,0 +1,27 @@
+{
+  "train_examples": 72,
+  "test_examples": 24,
+  "correct_test": 22,
+  "accuracy": 0.9166666666666666,
+  "mean_error_ms": 16.666666666666668,
+  "fixed_300_ms_mean_error": 116.66666666666667,
+  "confusion_matrix": [
+    [
+      8,
+      0,
+      0
+    ],
+    [
+      0,
+      6,
+      2
+    ],
+    [
+      0,
+      0,
+      8
+    ]
+  ],
+  "epochs": 600,
+  "seed": 23
+}
